@@ -1,6 +1,8 @@
 /**
  * @format
  */
+// sn-plugin-lib 0.1.65 migration: runtime permission check (see PluginConfig.json "uses-permissions")
+import {ensurePermissions} from './src/permissions';
 
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {NativeModules, DeviceEventEmitter} from 'react-native';
@@ -567,8 +569,25 @@ const executeCollectInBackground = useCallback(
     void loadCollectors();
   }, [loadCollectors]);
 
+  // sn-plugin-lib 0.1.65 migration: request FILE:READ/FILE:WRITE before wiring up
+  // button routing (declared in PluginConfig.json's "uses-permissions"). Collect
+  // reads/writes note elements, so if the permission is denied we show a status
+  // message instead of letting the first action fail with a host error code
+  // (1500/1501/1503).
   useEffect(() => {
     logDebug('App mounted');
+
+    let subscription: {remove: () => void} | undefined;
+
+    (async () => {
+      const granted = await ensurePermissions();
+      if (!granted) {
+        logError('Required permission denied on mount');
+        setUserStatus(
+          'Missing permission: enable file read/write access for SuperCollector to work.',
+        );
+        return;
+      }
 
      const routeButton = (buttonId: number) => {
        logDebug('routeButton', {buttonId});
@@ -602,7 +621,7 @@ const executeCollectInBackground = useCallback(
       setUserStatus('Manage collectors.');
     }
 
-    const subscription = DeviceEventEmitter.addListener(
+    subscription = DeviceEventEmitter.addListener(
       PLUGIN_BUTTON_EVENT,
       ({id}: {id: number}) => {
         logDebug('live plugin button event', {id});
@@ -610,10 +629,11 @@ const executeCollectInBackground = useCallback(
         routeButton(id);
       },
     );
+    })();
 
     return () => {
       logDebug('App unmount cleanup start');
-      subscription.remove();
+      subscription?.remove();
       clearCloseTimer();
       capturedLassoRef.current = null;
       captureRunIdRef.current += 1;
