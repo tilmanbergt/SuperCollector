@@ -1,12 +1,46 @@
-import {PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI} from 'sn-plugin-lib';import type {Element} from 'sn-plugin-lib';
 import {
-  COLLECTOR_NOTE_PATH,
-  COLLECTOR_PAGE_TEMPLATE,
-} from './collectorConfig';
+  PluginCommAPI,
+  PluginFileAPI,
+  PluginManager,
+  PluginNoteAPI,
+} from 'sn-plugin-lib';
+import type {Element} from 'sn-plugin-lib';
+import {COLLECTOR_LINK_LAYOUT} from './collectorConfig';
+import {
+  createBacklinkElementForCollectorPage,
+  insertForwardLinkOnCurrentSourcePage,
+} from './noteLinks';
+import {recycleElements} from './recycle';
 import {createElementsForCollector} from './cloneLassoElements';
-import {createCollectorPlacement} from './placement';
 import type {CapturedLasso} from './capturedLasso';
+import {
+  assertPlacementFitsCollectorRect,
+  createCollectorPlacement,
+  findNextCollectorInsertionTop,
+} from './placement';
 import {logDebug, logError} from './debugLog';
+import type {
+  CollectorConfig,
+  CollectorTarget,
+} from './model/collectorTypes';
+import {
+  DEFAULT_COLLECTOR,
+  DEFAULT_COLLECTOR_TARGET,
+} from './model/defaultCollectors';
+
+export type CollectMode = 'elements' | 'stickerDiagnostic';
+
+export type CollectLassoOptions = {
+  mode?: CollectMode;
+  verboseLogging?: boolean;
+};
+
+export type CollectLassoCommand = {
+  captured: CapturedLasso;
+  collector: CollectorConfig;
+  target: CollectorTarget;
+  options?: CollectLassoOptions;
+};
 
 export type CollectLassoResult = {
   targetPath: string;
@@ -17,12 +51,7 @@ export type CollectLassoResult = {
   mode: CollectMode;
   diagnosticStickerPath?: string;
 };
-export type CollectMode = 'elements' | 'stickerDiagnostic';
 
-export type CollectLassoOptions = {
-  mode?: CollectMode;
-  verboseLogging?: boolean;
-};
 function summarizeApiResponse<T>(
   response: {success: boolean; result?: T; error?: {message: string}},
 ): {
@@ -45,6 +74,7 @@ function summarizeApiResponse<T>(
     error: response.error?.message ?? null,
   };
 }
+
 async function saveCurrentNoteBeforeFileWrites(label: string): Promise<void> {
   logDebug('saveCurrentNoteBeforeFileWrites start', {label});
 
@@ -66,52 +96,9 @@ async function saveCurrentNoteBeforeFileWrites(label: string): Promise<void> {
     );
   }
 }
-function getApiResult<T>(
-  label: string,
-  response: {success: boolean; result?: T; error?: {message: string}},
-): T {
-  logDebug(`${label} response`, summarizeApiResponse(response));
 
-  if (
-    !response.success ||
-    response.result === undefined ||
-    response.result === null
-  ) {
-    throw new Error(response.error?.message ?? `${label} failed.`);
-  }
 
-  return response.result;
-}
 
-async function recycleElements(
-  elements: Element[],
-  label: string,
-): Promise<void> {
-  logDebug(`recycleElements start: ${label}`, {count: elements.length});
-
-  for (const element of elements) {
-    try {
-      const maybeRecycle = (element as unknown as {recycle?: unknown}).recycle;
-
-      if (typeof maybeRecycle !== 'function') {
-        logDebug(`recycleElements skipped element without recycle(): ${label}`, {
-          elementType: element.type,
-          numInPage: element.numInPage,
-        });
-        continue;
-      }
-
-      await maybeRecycle.call(element);
-    } catch (error) {
-      logError(`Could not recycle element during ${label}`, error, {
-        elementType: element.type,
-        numInPage: element.numInPage,
-      });
-    }
-  }
-
-  logDebug(`recycleElements complete: ${label}`);
-}
 async function saveStickerDiagnostic(
   captured: CapturedLasso,
 ): Promise<CollectLassoResult> {
@@ -146,114 +133,137 @@ async function saveStickerDiagnostic(
       'Sticker diagnostic saved the current lasso as a sticker file. It did not insert into Collector.note.',
   };
 }
-export async function collectCapturedLassoToCollectorNote(
-  captured: CapturedLasso,
-  options: CollectLassoOptions = {},
-): Promise<CollectLassoResult> {
-  let clonedElements: Element[] = [];
+function rectHeight(rect: {top: number; bottom: number}): number {
+  return rect.bottom - rect.top;
+}
+
+function assertSupportedInsertStyle(target: CollectorTarget): void {
+  if (target.insertStyle === 'firstFreeSpace') {
+    throw new Error(
+      'This collector target uses first-free-space insertion, but that insertion style is not implemented yet.',
+    );
+  }
+}
+function assertSupportedScaleMode(collector: CollectorConfig): void {
+  const scaleMode = collector.behavior.scaleMode;
+
+  if (scaleMode.kind === 'maxHeight' && scaleMode.maxHeight <= 0) {
+    throw new Error('Collector maxHeight must be greater than 0.');
+  }
+}
+
+export async function collectCapturedLassoToCollectorTarget({
+  captured,
+  collector,
+  target,
+  options = {},
+}: CollectLassoCommand): Promise<CollectLassoResult> {
+   let clonedElements: Element[] = [];
+   let extraCreatedElements: Element[] = [];
   const mode = options.mode ?? 'elements';
-  logDebug('collectCapturedLassoToCollectorNote start', {
-    collectorPath: COLLECTOR_NOTE_PATH,
-    collectorTemplate: COLLECTOR_PAGE_TEMPLATE,
+
+  logDebug('collectCapturedLassoToCollectorTarget start', {
+    collectorId: collector.id,
+    collectorName: collector.name,
+    collectorPath: collector.targetNotePath,
+    targetId: target.id,
+    targetName: target.name,
+    targetPage: target.page,
+    targetRect: target.rect,
+    behavior: collector.behavior,
     sourcePath: captured.sourcePath,
     sourcePage: captured.sourcePage,
     lassoRect: captured.lassoRect,
     itemCount: captured.items.length,
     itemKinds: captured.items.map(item => item.kind),
     skippedDuringCapture: captured.skippedCount,
+    mode,
+    verboseLogging: options.verboseLogging ?? false,
   });
 
   try {
     if (captured.items.length === 0) {
       throw new Error('The captured lasso selection contains no supported elements.');
     }
-    if (captured.sourcePath === COLLECTOR_NOTE_PATH) {
+
+    if (captured.sourcePath === collector.targetNotePath) {
       throw new Error(
-        'Source note and Collector.note are the same file. Refusing to collect.',
+        'Source note and collector target note are the same file. Refusing to collect.',
       );
     }
+
     if (mode === 'stickerDiagnostic') {
       return await saveStickerDiagnostic(captured);
     }
-    await saveCurrentNoteBeforeFileWrites('before collector page insert');
 
-    if (!COLLECTOR_PAGE_TEMPLATE) {
-      throw new Error(
-        'Collector page template is missing. Set COLLECTOR_PAGE_TEMPLATE in collectorConfig.ts.',
-      );
-    }
+    assertSupportedScaleMode(collector);
+assertSupportedInsertStyle(target);
+    // await saveCurrentNoteBeforeFileWrites('before collector target insertElements');
 
-    logDebug('getNoteTotalPageNum start', {
-      collectorPath: COLLECTOR_NOTE_PATH,
-    });
+    const targetPage = target.page;
+    const insertRect = target.rect;
 
-    const totalPages = getApiResult(
-      'getNoteTotalPageNum',
-      await PluginFileAPI.getNoteTotalPageNum(COLLECTOR_NOTE_PATH),
-    );
-
-    const targetPage = totalPages;
-
-    logDebug('target page calculated', {
-      totalPages,
+    const nextTop = await findNextCollectorInsertionTop({
+      collectorPath: collector.targetNotePath,
       targetPage,
-      note:
-        'getNoteTotalPageNum returns count; appended page is addressed by zero-based index totalPages.',
+      insertRect,
+      verticalGap: collector.behavior.verticalGap,
     });
 
-    const insertPageParams = {
-      notePath: COLLECTOR_NOTE_PATH,
-      page: totalPages,
-      template: COLLECTOR_PAGE_TEMPLATE,
-    };
+   const contentTop = nextTop;
 
-    logDebug('insertNotePage start', {
-      ...insertPageParams,
-      templateType: typeof COLLECTOR_PAGE_TEMPLATE,
-    });
+ const placement = await createCollectorPlacement({
+   sourcePath: captured.sourcePath,
+   sourcePage: captured.sourcePage,
+   targetPath: collector.targetNotePath,
+   targetPage,
+   items: captured.items,
+   fallbackLassoRect: captured.lassoRect,
+   targetLeft: insertRect.left,
+   targetTop: contentTop,
+   scaleMode: collector.behavior.scaleMode,
+ });
 
-    const insertPageRes = await PluginFileAPI.insertNotePage(insertPageParams);
+assertPlacementFitsCollectorRect(placement.placedContentBounds, {
+  targetLeft: placement.placedContentBounds.left,
+  targetTop: placement.placedContentBounds.top,
+  insertRect,
+});
 
-    logDebug('insertNotePage response', summarizeApiResponse(insertPageRes));
+const movedContentBottom = placement.placedContentBounds.bottom;
 
-    if (!insertPageRes.success) {
-      throw new Error(
-        insertPageRes.error?.message ?? 'Could not add collector page.',
-      );
-    }
+   const backlinkRect = collector.behavior.addBacklink
+     ? {
+         left: insertRect.left,
+         top: movedContentBottom + COLLECTOR_LINK_LAYOUT.gapBelowLink,
+         right: Math.min(
+           insertRect.left + COLLECTOR_LINK_LAYOUT.width,
+           insertRect.right,
+         ),
+         bottom:
+           movedContentBottom +
+           COLLECTOR_LINK_LAYOUT.gapBelowLink +
+           COLLECTOR_LINK_LAYOUT.height,
+       }
+     : null;
 
-    logDebug('createCollectorPlacement start', {
-      sourcePath: captured.sourcePath,
-      sourcePage: captured.sourcePage,
-      targetPath: COLLECTOR_NOTE_PATH,
-      targetPage,
-      fallbackLassoRect: captured.lassoRect,
-      itemCount: captured.items.length,
-    });
+   if (backlinkRect && backlinkRect.bottom > insertRect.bottom) {
+     throw new Error(
+       'Copied content fits, but the backlink does not fit below it in the collector target area.',
+     );
+   }
 
-    const placement = await createCollectorPlacement({
-      sourcePath: captured.sourcePath,
-      sourcePage: captured.sourcePage,
-      targetPath: COLLECTOR_NOTE_PATH,
-      targetPage,
-      items: captured.items,
-      fallbackLassoRect: captured.lassoRect,
-    });
-
-    logDebug('createCollectorPlacement complete', {
-      contentBounds: placement.contentBounds,
-      pixelDelta: placement.pixelDelta,
-      sourcePageSize: placement.sourcePageSize,
-      targetPageSize: placement.targetPageSize,
-    });
-
-    logDebug('createElementsForCollector start', {
-      itemCount: captured.items.length,
-      itemKinds: captured.items.map(item => item.kind),
-      targetPage,
-      pixelDelta: placement.pixelDelta,
-      contentBounds: placement.contentBounds,
-    });
+logDebug('createElementsForCollector start', {
+  itemCount: captured.items.length,
+  itemKinds: captured.items.map(item => item.kind),
+  targetPage,
+  pixelDelta: placement.pixelDelta,
+  contentBounds: placement.contentBounds,
+  backlinkRect,
+  contentTop,
+  visualScale: placement.visualScale,
+  placedContentBounds: placement.placedContentBounds,
+});
 
     const cloneResult = await createElementsForCollector({
       items: captured.items,
@@ -262,7 +272,19 @@ export async function collectCapturedLassoToCollectorNote(
     });
 
     clonedElements = cloneResult.clonedElements;
+  const elementsToInsert: Element[] = [...clonedElements];
 
+    if (backlinkRect) {
+      const backlinkElement = await createBacklinkElementForCollectorPage({
+        collectorPage: targetPage,
+        backlinkRect,
+        sourcePath: captured.sourcePath,
+        sourcePage: captured.sourcePage,
+      });
+
+      extraCreatedElements.push(backlinkElement);
+      elementsToInsert.push(backlinkElement);
+    }
     logDebug('createElementsForCollector complete', {
       copiedCount: cloneResult.copiedCount,
       skippedCount: cloneResult.skippedCount,
@@ -277,16 +299,18 @@ export async function collectCapturedLassoToCollectorNote(
     }
 
     logDebug('insertElements start', {
-      collectorPath: COLLECTOR_NOTE_PATH,
+      collectorPath: collector.targetNotePath,
       targetPage,
-      elementCount: clonedElements.length,
-      elementTypes: clonedElements.map(element => element.type),
+      clonedElementCount: clonedElements.length,
+      extraElementCount: extraCreatedElements.length,
+      elementCount: elementsToInsert.length,
+      elementTypes: elementsToInsert.map(element => element.type),
     });
 
     const insertElementsRes = await PluginFileAPI.insertElements(
-      COLLECTOR_NOTE_PATH,
+      collector.targetNotePath,
       targetPage,
-      clonedElements,
+      elementsToInsert,
     );
 
     logDebug('insertElements response', summarizeApiResponse(insertElementsRes));
@@ -297,27 +321,50 @@ export async function collectCapturedLassoToCollectorNote(
       );
     }
 
+
+
+    if (collector.behavior.addSourceLink) {
+      await insertForwardLinkOnCurrentSourcePage({
+        sourcePath: captured.sourcePath,
+        sourcePage: captured.sourcePage,
+        sourceLassoRect: captured.lassoRect,
+        collectorPath: collector.targetNotePath,
+        collectorPage: targetPage,
+      });
+    }
+
+    if (collector.behavior.sourceAction !== 'keep') {
+      logDebug('collector source action not implemented yet', {
+        sourceAction: collector.behavior.sourceAction,
+      });
+    }
+
     const displayPage = targetPage + 1;
     const totalSkipped = captured.skippedCount + cloneResult.skippedCount;
 
     const message =
-      `Copied ${cloneResult.copiedCount} element(s) to Collector.note page ${displayPage}.` +
+      `Copied ${cloneResult.copiedCount} element(s) to ${collector.name} / ${target.name} on page ${displayPage}.` +
       (totalSkipped > 0
         ? ` Skipped ${totalSkipped} unsupported element(s).`
         : '');
 
     logDebug(`USER_STATUS: ${message}`, {
-      targetPath: COLLECTOR_NOTE_PATH,
+      collectorId: collector.id,
+      collectorName: collector.name,
+      targetId: target.id,
+      targetName: target.name,
+      targetPath: collector.targetNotePath,
       targetPage,
       displayPage,
       copiedCount: cloneResult.copiedCount,
       skippedDuringCapture: captured.skippedCount,
       skippedDuringClone: cloneResult.skippedCount,
       totalSkipped,
+      mode,
     });
 
     return {
-      targetPath: COLLECTOR_NOTE_PATH,
+      targetPath: collector.targetNotePath,
       targetPage,
       copiedCount: cloneResult.copiedCount,
       skippedCount: totalSkipped,
@@ -325,20 +372,48 @@ export async function collectCapturedLassoToCollectorNote(
       mode,
     };
   } catch (error) {
-    logError('collectCapturedLassoToCollectorNote failed', error, {
-      collectorPath: COLLECTOR_NOTE_PATH,
+    logError('collectCapturedLassoToCollectorTarget failed', error, {
+      collectorId: collector.id,
+      collectorName: collector.name,
+      collectorPath: collector.targetNotePath,
+      targetId: target.id,
+      targetName: target.name,
+      targetPage: target.page,
+      targetRect: target.rect,
       sourcePath: captured.sourcePath,
       sourcePage: captured.sourcePage,
       itemCount: captured.items.length,
       itemKinds: captured.items.map(item => item.kind),
       skippedDuringCapture: captured.skippedCount,
+      mode,
     });
 
     throw error;
   } finally {
-    logDebug('collectCapturedLassoToCollectorNote finished', {
+   await recycleElements(
+      [...clonedElements, ...extraCreatedElements],
+      'created collector insert elements',
+    );
+    logDebug('collectCapturedLassoToCollectorTarget finished', {
       clonedElementCount: clonedElements.length,
-      note: 'cloned element recycling temporarily disabled during copy-integrity diagnosis',
     });
   }
+}
+
+/**
+ * Compatibility wrapper.
+ *
+ * Existing callers can still use the old function. New UI code should call
+ * collectCapturedLassoToCollectorTarget().
+ */
+export async function collectCapturedLassoToCollectorNote(
+  captured: CapturedLasso,
+  options: CollectLassoOptions = {},
+): Promise<CollectLassoResult> {
+  return collectCapturedLassoToCollectorTarget({
+    captured,
+    collector: DEFAULT_COLLECTOR,
+    target: DEFAULT_COLLECTOR_TARGET,
+    options,
+  });
 }

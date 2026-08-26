@@ -7,6 +7,8 @@ import {PluginManager} from 'sn-plugin-lib';
  */
 
 export const BUTTON_ID_COLLECT_LASSO = 7200;
+export const BUTTON_ID_MANAGE_COLLECTORS = 7210;
+
 export const PLUGIN_BUTTON_EVENT = 'collectorPluginButton';
 
 let pendingButtonId: number | null = null;
@@ -27,6 +29,8 @@ export function initPluginRouting(): void {
       );
 
       pendingButtonId = event.id;
+
+
       DeviceEventEmitter.emit(PLUGIN_BUTTON_EVENT, {id: event.id});
     },
   });

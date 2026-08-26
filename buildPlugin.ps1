@@ -1209,13 +1209,16 @@ function Main {
         Write-ColorOutput '=== Step 10: Invoke Gradle to build APK ===' 'Blue'
         $buildSuccess = Build-AndroidApk -ProjectRoot $projectRoot -BuildGeneratedConfigFile $buildGeneratedConfigFile -RequireReactPackagesCheck:$false
 
+
+
         # Step 11: Copy APK and update nativeCodePackage
         if ($buildSuccess) {
             Write-ColorOutput '=== Step 11: Copy APK and update nativeCodePackage ===' 'Blue'
             $apkCopied = Copy-ApkAndUpdateConfig -ProjectRoot $projectRoot -BuildGeneratedDir $buildGeneratedDir -BuildGeneratedConfigFile $buildGeneratedConfigFile
             if (-not $apkCopied) { Write-ColorOutput 'Failed to copy APK or update configuration' 'Red' }
         } else {
-            Write-ColorOutput 'Gradle build failed, skipping APK copy and configuration update' 'Red'
+            Write-ColorOutput 'ERROR: Step 10 (Gradle build) failed. Terminating script to prevent invalid packaging.' 'Red'
+            exit 1
         }
 
         # Step 12: Parse Autolinking source PackageList.java, filter and merge
@@ -1309,4 +1312,4 @@ function Resolve-ClassesDir {
 
 # Execute main function
 Main
-adb push "build\outputs\supernote-collector.snplg" "/storage/emulated/0/MyStyle/"
+adb push "build\outputs\SuperCollector.snplg" "/storage/emulated/0/MyStyle/"

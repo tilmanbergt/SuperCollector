@@ -8,7 +8,8 @@ import {
 } from './capturedLasso';
 import {movePoint, moveRect, type Point} from './geometry';
 import {
-  moveStrokePointToCollector,
+  createStrokePointMover,
+  moveVisualPointToCollector,
   type CollectorPlacement,
 } from './placement';
 import {logVerbose, logDebug, logError} from './debugLog';
@@ -54,7 +55,21 @@ async function writeAccessorRange<T>(
     ok,
   });
 }
+function scaleNumber(value: number, scale: number): number {
+  if (scale === 1) {
+    return value;
+  }
 
+  return value * scale;
+}
+
+function scalePositiveInteger(value: number, scale: number): number {
+  if (scale === 1) {
+    return value;
+  }
+
+  return Math.max(1, Math.round(value * scale));
+}
 function calculateMaxPoint(points: Point[]): Point {
   let maxX = 0;
   let maxY = 0;
@@ -99,7 +114,10 @@ async function createStrokeItem(
 
   target.pageNum = targetPage;
   target.layerNum = 0;
-  target.thickness = item.thickness;
+  target.thickness = scalePositiveInteger(
+    item.thickness,
+    placement.visualScale,
+  );
 
   if (!target.stroke) {
     logDebug('createStrokeItem failed', {
@@ -111,9 +129,8 @@ async function createStrokeItem(
   target.stroke.penColor = item.penColor;
   target.stroke.penType = item.penType;
 
-  const movedPoints = item.points.map(point =>
-    moveStrokePointToCollector(point, placement),
-  );
+  const moveStrokePoint = createStrokePointMover(placement);
+  const movedPoints = item.points.map(moveStrokePoint);
 
   await writeAccessorRange('stroke.points', target.stroke.points, movedPoints);
 
@@ -243,7 +260,10 @@ async function createGeometryItem(
 
   target.pageNum = targetPage;
   target.layerNum = 0;
-  target.thickness = item.thickness;
+  target.thickness = scalePositiveInteger(
+    item.thickness,
+    placement.visualScale,
+  );
 
   if (!target.geometry) {
     return null;
@@ -253,29 +273,31 @@ async function createGeometryItem(
   target.geometry.type = item.geometryType;
   target.geometry.penColor = item.penColor;
   target.geometry.penType = item.penType;
-  target.geometry.penWidth = item.penWidth;
-  target.geometry.ellipseAngle = item.ellipseAngle ?? 0;
-  target.geometry.ellipseMajorAxisRadius =
-    item.ellipseMajorAxisRadius ?? 0;
-  target.geometry.ellipseMinorAxisRadius =
-    item.ellipseMinorAxisRadius ?? 0;
+ target.geometry.penWidth = scalePositiveInteger(
+   item.penWidth,
+   placement.visualScale,
+ );
+ target.geometry.ellipseAngle = item.ellipseAngle ?? 0;
+ target.geometry.ellipseMajorAxisRadius = scaleNumber(
+   item.ellipseMajorAxisRadius ?? 0,
+   placement.visualScale,
+ );
+ target.geometry.ellipseMinorAxisRadius = scaleNumber(
+   item.ellipseMinorAxisRadius ?? 0,
+   placement.visualScale,
+ );
 
   if (item.ellipseCenterPoint) {
-    target.geometry.ellipseCenterPoint = movePoint(
+    target.geometry.ellipseCenterPoint = moveVisualPointToCollector(
       item.ellipseCenterPoint,
-      placement.pixelDelta.x,
-      placement.pixelDelta.y,
+      placement,
     );
   }
 
   if (item.points) {
-    target.geometry.points = item.points.map(point =>
-      movePoint(
-        point,
-        placement.pixelDelta.x,
-        placement.pixelDelta.y,
-      ),
-    );
+   target.geometry.points = item.points.map(point =>
+     moveVisualPointToCollector(point, placement),
+   );
   }
 
   logDebug('createGeometryItem complete', {

@@ -1,11 +1,11 @@
 {
-    "pluginID": "supernote-collector",
-    "pluginKey": "supernote-collector953",
+    "pluginID": "SuperCollector",
+    "pluginKey": "SuperCollector",
     "iconPath": "./assets/toolbar_icon.png",
     "desc": "Collect todos and material from Supernote",
-    "name": "Super Collector",
+    "name": "SuperCollector",
     "versionCode": "1",
     "versionName": "0.1.0",
     "jsMainPath": "index",
-    "author": "Laumss"
+    "author": "Tilman Bergt"
 }

@@ -2,29 +2,14 @@
  * @format
  */
 
-/**
- * Main SuperCollector UI shell.
- *
- * Snapshot MVP version:
- * - opens from the lasso toolbar
- * - immediately captures the lasso selection into plain JS snapshot data
- * - keeps the dialog open after capture
- * - lets the user confirm copying to Collector.note
- * - mirrors every user-facing status message into adb logs
- */
-
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {
-  DeviceEventEmitter,
-  SafeAreaView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
-import {PluginManager} from 'sn-plugin-lib';
+import {NativeModules, DeviceEventEmitter} from 'react-native';
+import RNFS from 'react-native-fs';
+import {PluginCommAPI, PluginManager} from 'sn-plugin-lib';
+import {captureCurrentLassoTargetBounds} from './src/collector/targetBounds';
 import {
   BUTTON_ID_COLLECT_LASSO,
+  BUTTON_ID_MANAGE_COLLECTORS,
   PLUGIN_BUTTON_EVENT,
   checkPendingButton,
 } from './src/pluginRouting';
@@ -33,14 +18,52 @@ import {
   type CapturedLasso,
 } from './src/collector/capturedLasso';
 import {
-  collectCapturedLassoToCollectorNote,
-  type CollectMode,
-} from './src/collector/collectLassoToCollectorNote';import {
+  collectCapturedLassoToCollectorTarget,
+} from './src/collector/collectLassoToCollectorNote';
+import {
   logDebug,
   logError,
   logUserStatus,
   setCollectorLoggingConfig,
 } from './src/collector/debugLog';
+import type {
+  CollectorConfig,
+  CollectorTarget,
+} from './src/collector/model/collectorTypes';
+import {
+  exportCollectorRegistry,
+  importCollectorRegistry,
+  loadCollectorRegistry,
+  saveCollectorRegistry,
+} from './src/collector/model/collectorRegistry';
+import {DEFAULT_COLLECTOR_REGISTRY} from './src/collector/model/defaultCollectors';
+import {CollectorChooserView} from './src/collector/ui/CollectorChooserView';
+import {CollectorManageView} from './src/collector/ui/CollectorManageView';
+import {CollectorEditView} from './src/collector/ui/CollectorEditView';
+
+type Screen =
+  | {kind: 'chooser'}
+  | {kind: 'manage'}
+  | {kind: 'editCollector'; collectorId: string};
+type ManageEntryMode = 'direct' | 'fromCollectorFlow';
+
+type BackgroundCollectPayload = {
+  version: 1;
+  createdAt: number;
+  captured: CapturedLasso;
+  collector: CollectorConfig;
+  target: CollectorTarget;
+  options: {
+    mode: 'elements';
+    verboseLogging: boolean;
+  };
+};
+
+const CollectorBridge = NativeModules.CollectorBridge as
+  | {
+      startCollectService?: (payloadPath: string) => Promise<boolean>;
+    }
+  | undefined;
 
 async function clearLassoStateAfterOperation(label: string): Promise<void> {
   try {
@@ -69,25 +92,130 @@ async function clearLassoStateAfterOperation(label: string): Promise<void> {
     logError('setLassoBoxState failed', error, {label});
   }
 }
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
+async function writeBackgroundCollectPayload(
+  payload: BackgroundCollectPayload,
+): Promise<string> {
+  const pluginDir = await PluginManager.getPluginDirPath();
+  const payloadPath = `${pluginDir}/supercollector-background-${Date.now()}.json`;
 
-function App(): React.JSX.Element {
+  await RNFS.writeFile(payloadPath, JSON.stringify(payload), 'utf8');
+
+  return payloadPath;
+}
+
+function App(props: any): React.JSX.Element {
+    const resolveCurrentLassoTargetBounds = useCallback(async () => {
+      return captureCurrentLassoTargetBounds();
+    }, []);
+      const requireApiResult = useCallback(
+        <T,>(
+          label: string,
+          response: {success: boolean; result?: T; error?: {message: string}},
+        ): T => {
+          logDebug(`${label} response`, {
+            success: response.success,
+            hasResult: response.result !== undefined && response.result !== null,
+            error: response.error?.message ?? null,
+          });
+
+          if (
+            !response.success ||
+            response.result === undefined ||
+            response.result === null
+          ) {
+            throw new Error(response.error?.message ?? `${label} failed.`);
+          }
+
+          return response.result;
+        },
+        [],
+      );
+
+  const [manageEntryMode, setManageEntryMode] =
+    useState<ManageEntryMode>('fromCollectorFlow');
+  const [screen, setScreen] = useState<Screen>({kind: 'chooser'});
   const [status, setStatus] = useState(
     'Opening Collector and preparing to read lasso selection...',
   );
-  const [isDetailedLogging, setIsDetailedLogging] = useState(false);
-  const [collectMode, setCollectMode] = useState<CollectMode>('elements');
+  const [isDetailedLogging] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
+  const [isSavingCollector, setIsSavingCollector] = useState(false);
   const [isCaptureReady, setIsCaptureReady] = useState(false);
   const [capturedLasso, setCapturedLasso] = useState<CapturedLasso | null>(null);
+  const [collectors, setCollectors] = useState<CollectorConfig[]>(
+    DEFAULT_COLLECTOR_REGISTRY.collectors,
+  );
+  const [selectedCollectorForTargets, setSelectedCollectorForTargets] =
+    useState<CollectorConfig | null>(null);
 
   const capturedLassoRef = useRef<CapturedLasso | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captureRunIdRef = useRef(0);
 
+
+
+  const resolveCurrentNotePath = useCallback(async (): Promise<string> => {
+    return requireApiResult(
+      'getCurrentFilePath for collector edit',
+      await PluginCommAPI.getCurrentFilePath(),
+    );
+  }, [requireApiResult]);
+
+  const resolveCurrentPage = useCallback(async (): Promise<number> => {
+    return requireApiResult(
+      'getCurrentPageNum for collector edit',
+      await PluginCommAPI.getCurrentPageNum(),
+    );
+  }, [requireApiResult]);
   const setUserStatus = useCallback((message: string, data?: unknown) => {
     setStatus(logUserStatus(message, data));
   }, []);
+  const exportConfig = useCallback(async () => {
+    setIsBusy(true);
+    setUserStatus('Exporting collector config...');
+
+    try {
+      const exportPath = await exportCollectorRegistry();
+
+      setUserStatus(`Exported collector config to ${exportPath}.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+
+      logError('exportConfig failed', error);
+      setUserStatus(`Export failed: ${message}`);
+    } finally {
+      setIsBusy(false);
+    }
+  }, [setUserStatus]);
+
+  const importConfig = useCallback(async () => {
+    setIsBusy(true);
+    setUserStatus('Importing collector config...');
+
+    try {
+      const registry = await importCollectorRegistry();
+
+      setCollectors(registry.collectors);
+      setSelectedCollectorForTargets(null);
+      setScreen({kind: 'manage'});
+
+      setUserStatus(
+        `Imported ${registry.collectors.length} collector(s) from config export.`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+
+      logError('importConfig failed', error);
+      setUserStatus(`Import failed: ${message}`);
+    } finally {
+      setIsBusy(false);
+    }
+  }, [setUserStatus]);
+
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current) {
@@ -98,9 +226,35 @@ function App(): React.JSX.Element {
 
   const closePluginView = useCallback(() => {
     clearCloseTimer();
-    logDebug('closePluginView requested by user');
+    logDebug('closePluginView requested');
     PluginManager.closePluginView();
   }, [clearCloseTimer]);
+
+  const closePluginViewSoon = useCallback(() => {
+    clearCloseTimer();
+
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      logDebug('closePluginViewSoon timer fired');
+      PluginManager.closePluginView();
+    }, 400);
+  }, [clearCloseTimer]);
+
+  const loadCollectors = useCallback(async () => {
+    try {
+      const registry = await loadCollectorRegistry();
+      setCollectors(registry.collectors);
+
+      logDebug('App loaded collector registry', {
+        collectorCount: registry.collectors.length,
+        collectorNames: registry.collectors.map(collector => collector.name),
+      });
+    } catch (error) {
+      logError('App failed to load collector registry', error);
+      setCollectors(DEFAULT_COLLECTOR_REGISTRY.collectors);
+      setUserStatus('Could not load collector configuration. Using defaults.');
+    }
+  }, [setUserStatus]);
 
   const startCapture = useCallback(
     async (reason: string) => {
@@ -113,6 +267,8 @@ function App(): React.JSX.Element {
       setIsCaptureReady(false);
       setCapturedLasso(null);
       capturedLassoRef.current = null;
+      setSelectedCollectorForTargets(null);
+      setScreen({kind: 'chooser'});
 
       setUserStatus('Reading lasso selection...', {reason, captureRunId});
 
@@ -183,9 +339,109 @@ function App(): React.JSX.Element {
     [setUserStatus],
   );
 
-  const executeCollect = useCallback(async () => {
-    logDebug('executeCollect pressed', {
-      hasCapturedLasso: !!capturedLassoRef.current,
+  const executeCollect = useCallback(
+    async (collector: CollectorConfig, target: CollectorTarget) => {
+      logDebug('executeCollect pressed', {
+        collectorId: collector.id,
+        collectorName: collector.name,
+        targetId: target.id,
+        targetName: target.name,
+        hasCapturedLasso: !!capturedLassoRef.current,
+        isCaptureReady,
+        isBusy,
+      });
+
+      if (isBusy) {
+        setUserStatus('Collector is still working. Please wait.');
+        return;
+      }
+
+      const lassoToCollect = capturedLassoRef.current;
+
+      if (!lassoToCollect || !isCaptureReady) {
+        setUserStatus(
+          'Collect failed: No captured lasso selection is available.',
+        );
+        return;
+      }
+
+      setIsBusy(true);
+      setUserStatus(`Collecting to ${collector.name} / ${target.name}...`, {
+        collectorId: collector.id,
+        collectorName: collector.name,
+        targetId: target.id,
+        targetName: target.name,
+        sourcePath: lassoToCollect.sourcePath,
+        sourcePage: lassoToCollect.sourcePage,
+        itemCount: lassoToCollect.items.length,
+        itemKinds: lassoToCollect.items.map(item => item.kind),
+        skippedDuringCapture: lassoToCollect.skippedCount,
+      });
+
+      try {
+        const result = await collectCapturedLassoToCollectorTarget({
+          captured: lassoToCollect,
+          collector,
+          target,
+          options: {
+            mode: 'elements',
+            verboseLogging: isDetailedLogging,
+          },
+        });
+
+        capturedLassoRef.current = null;
+        setCapturedLasso(null);
+        setIsCaptureReady(false);
+        setSelectedCollectorForTargets(null);
+        captureRunIdRef.current += 1;
+
+        await clearLassoStateAfterOperation('successful collect');
+
+        setUserStatus(result.message, {
+          targetPath: result.targetPath,
+          targetPage: result.targetPage,
+          copiedCount: result.copiedCount,
+          skippedCount: result.skippedCount,
+        });
+
+        logDebug('successful collect completed; closing plugin view shortly', {
+          mode: result.mode,
+        });
+
+        closePluginViewSoon();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+
+        logError('executeCollect failed', error, {
+          collectorId: collector.id,
+          targetId: target.id,
+        });
+
+        setUserStatus(`Collect failed: ${message}`);
+      } finally {
+        setIsBusy(false);
+        logDebug('executeCollect finished');
+      }
+    },
+    [
+      isBusy,
+      isCaptureReady,
+      setUserStatus,
+      isDetailedLogging,
+      closePluginViewSoon,
+    ],
+  );
+
+const executeCollectInBackground = useCallback(
+  async (collector: CollectorConfig, target: CollectorTarget) => {
+    const lassoToCollect = capturedLassoRef.current;
+
+    logDebug('executeCollectInBackground pressed', {
+      collectorId: collector.id,
+      collectorName: collector.name,
+      targetId: target.id,
+      targetName: target.name,
+      hasCapturedLasso: !!lassoToCollect,
       isCaptureReady,
       isBusy,
     });
@@ -195,76 +451,144 @@ function App(): React.JSX.Element {
       return;
     }
 
-    const lassoToCollect = capturedLassoRef.current;
-
     if (!lassoToCollect || !isCaptureReady) {
       setUserStatus(
-        'Collect failed: No captured lasso selection is available.',
+        'Background collect failed: No captured lasso selection is available.',
       );
       return;
     }
 
+    if (!CollectorBridge?.startCollectService) {
+      setUserStatus('Background collect failed: native bridge is unavailable.');
+      logError('CollectorBridge.startCollectService not found');
+      return;
+    }
+
     setIsBusy(true);
-    setUserStatus('Copying captured lasso selection to Collector.note...', {
-      sourcePath: lassoToCollect.sourcePath,
-      sourcePage: lassoToCollect.sourcePage,
-      itemCount: lassoToCollect.items.length,
-      itemKinds: lassoToCollect.items.map(item => item.kind),
-      skippedDuringCapture: lassoToCollect.skippedCount,
-    });
+    setUserStatus(`Starting background collection to ${target.name}...`);
 
     try {
-      const result = await collectCapturedLassoToCollectorNote(
-        lassoToCollect,
-        {
-          mode: collectMode,
+      const payloadPath = await writeBackgroundCollectPayload({
+        version: 1,
+        createdAt: Date.now(),
+        captured: lassoToCollect,
+        collector,
+        target,
+        options: {
+          mode: 'elements',
           verboseLogging: isDetailedLogging,
         },
-      );
-capturedLassoRef.current = null;
-setCapturedLasso(null);
-setIsCaptureReady(false);
-captureRunIdRef.current += 1;
-
-
-      setUserStatus(result.message, {
-        targetPath: result.targetPath,
-        targetPage: result.targetPage,
-        copiedCount: result.copiedCount,
-        skippedCount: result.skippedCount,
       });
-  logDebug('successful collect completed; plugin left open for diagnosis', {
-        mode: result.mode,
+
+      logDebug('background collect payload written', {
+        payloadPath,
+        collectorId: collector.id,
+        targetId: target.id,
+        itemCount: lassoToCollect.items.length,
       });
+
+      await CollectorBridge.startCollectService(payloadPath);
+
+      capturedLassoRef.current = null;
+      setCapturedLasso(null);
+      setIsCaptureReady(false);
+      setSelectedCollectorForTargets(null);
+      captureRunIdRef.current += 1;
+
+      setUserStatus(`Background collection started for ${target.name}.`);
+      logDebug('background collect service started; closing plugin view');
+
+      setTimeout(() => {
+        closePluginView();
+      }, 300);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-
-      logError('executeCollect failed', error);
-      setUserStatus(`Collect failed: ${message}`);
+      logError('Failed to initiate background collection', error);
+      setUserStatus('Failed to start background process.');
     } finally {
       setIsBusy(false);
-      logDebug('executeCollect finished');
     }
-  }, [isBusy, isCaptureReady, setUserStatus,collectMode,
-                                            isDetailedLogging]);
+  },
+  [
+    closePluginView,
+    isBusy,
+    isCaptureReady,
+    isDetailedLogging,
+    setUserStatus,
+  ],
+);
+  const saveEditedCollector = useCallback(
+    async (updatedCollector: CollectorConfig) => {
+      setIsSavingCollector(true);
+      setUserStatus(`Saving collector ${updatedCollector.name}...`);
+
+      try {
+        const nextCollectors = collectors.map(collector =>
+          collector.id === updatedCollector.id ? updatedCollector : collector,
+        );
+
+        const nextRegistry = {
+          version: 1 as const,
+          collectors: nextCollectors,
+        };
+
+        await saveCollectorRegistry(nextRegistry);
+        setCollectors(nextCollectors);
+        setScreen({kind: 'manage'});
+        setUserStatus(`Saved collector ${updatedCollector.name}.`);
+
+        logDebug('collector saved from edit screen', {
+          collectorId: updatedCollector.id,
+          collectorName: updatedCollector.name,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+
+        logError('saveEditedCollector failed', error, {
+          collectorId: updatedCollector.id,
+        });
+
+        setUserStatus(`Could not save collector: ${message}`);
+      } finally {
+        setIsSavingCollector(false);
+      }
+    },
+    [collectors, setUserStatus],
+  );
+
+
+
   useEffect(() => {
     setCollectorLoggingConfig({
       verbose: isDetailedLogging,
     });
   }, [isDetailedLogging]);
+
+  useEffect(() => {
+    void loadCollectors();
+  }, [loadCollectors]);
+
   useEffect(() => {
     logDebug('App mounted');
 
-    const routeButton = (buttonId: number) => {
-      logDebug('routeButton', {buttonId});
+     const routeButton = (buttonId: number) => {
+       logDebug('routeButton', {buttonId});
 
-      if (buttonId === BUTTON_ID_COLLECT_LASSO) {
-        void startCapture('collect lasso button');
-        return;
-      }
+       if (buttonId === BUTTON_ID_COLLECT_LASSO) {
+         void startCapture('collect lasso button');
+         return;
+       }
 
-      setUserStatus(`Unknown button id ${buttonId}.`);
-    };
+  if (buttonId === BUTTON_ID_MANAGE_COLLECTORS) {
+    setSelectedCollectorForTargets(null);
+    setManageEntryMode('direct');
+    setScreen({kind: 'manage'});
+    setUserStatus('Manage collectors.');
+    void loadCollectors();
+    return;
+  }
+
+       setUserStatus(`Unknown button id ${buttonId}.`);
+     };
 
     const pendingButton = checkPendingButton();
 
@@ -272,10 +596,10 @@ captureRunIdRef.current += 1;
       logDebug('pending button found on mount', {pendingButton});
       routeButton(pendingButton);
     } else {
-      logDebug(
-        'no pending button found on mount; starting capture anyway because Collector currently opens only from lasso',
-      );
-      void startCapture('no pending button on mount');
+      logDebug('no pending button found on mount; opening Manage collectors');
+      setManageEntryMode('direct');
+      setScreen({kind: 'manage'});
+      setUserStatus('Manage collectors.');
     }
 
     const subscription = DeviceEventEmitter.addListener(
@@ -293,7 +617,6 @@ captureRunIdRef.current += 1;
       clearCloseTimer();
       capturedLassoRef.current = null;
       captureRunIdRef.current += 1;
-      capturedLassoRef.current = null;
       logDebug('App unmount cleanup complete; no source native elements held');
     };
   }, [
@@ -304,184 +627,84 @@ captureRunIdRef.current += 1;
 
   const itemCount = capturedLasso?.items.length ?? 0;
   const skippedDuringCapture = capturedLasso?.skippedCount ?? 0;
-  const canCollect = isCaptureReady && !isBusy && !!capturedLasso && itemCount > 0;
+
+   if (screen.kind === 'manage') {
+     const isDirectManage = manageEntryMode === 'direct';
+
+     return (
+       <CollectorManageView
+         collectors={collectors}
+         isBusy={isBusy}
+         status={status}
+         backLabel={isDirectManage ? 'Cancel' : 'Back'}
+         onEditCollector={collectorId =>
+           setScreen({kind: 'editCollector', collectorId})
+         }
+         onImportConfig={() => {
+           void importConfig();
+         }}
+         onExportConfig={() => {
+           void exportConfig();
+         }}
+         onBack={
+           isDirectManage
+             ? closePluginView
+             : () => setScreen({kind: 'chooser'})
+         }
+       />
+     );
+   }
+
+  if (screen.kind === 'editCollector') {
+    const collector = collectors.find(item => item.id === screen.collectorId);
+
+    return collector ? (
+<CollectorEditView
+  collector={collector}
+  isSaving={isSavingCollector}
+  onSave={updatedCollector => {
+    void saveEditedCollector(updatedCollector);
+  }}
+  onCancel={() => setScreen({kind: 'manage'})}
+  onResolveCurrentNotePath={resolveCurrentNotePath}
+  onResolveCurrentPage={resolveCurrentPage}
+  onCaptureCurrentLassoTargetBounds={resolveCurrentLassoTargetBounds}
+/>
+    ) : (
+      <CollectorManageView
+        collectors={collectors}
+        onEditCollector={collectorId =>
+          setScreen({kind: 'editCollector', collectorId})
+        }
+        onBack={() => setScreen({kind: 'chooser'})}
+      />
+    );
+  }
 
   return (
-    <SafeAreaView style={styles.root}>
-      <View style={styles.card}>
-        <Text style={styles.title}>Collect to Collector.note</Text>
-
-        <Text style={styles.body}>
-            This will copy the lasso content captured when this dialog opened. Close and
-            reopen from the lasso toolbar to capture a new selection.
-        </Text>
-
-        <Text style={styles.status}>{status}</Text>
-
-        <View style={styles.metaBox}>
-          <Text style={styles.metaText}>
-            Capture:{' '}
-            {isCaptureReady
-              ? `${itemCount} item(s) ready`
-              : isBusy
-                ? 'reading...'
-                : 'not ready'}
-          </Text>
-
-          {skippedDuringCapture > 0 ? (
-            <Text style={styles.metaText}>
-              Skipped during capture: {skippedDuringCapture}
-            </Text>
-          ) : null}
-        </View>
-        <View style={styles.optionBox}>
-          <Text style={styles.optionTitle}>Diagnostic options</Text>
-
-          <TouchableOpacity
-            style={styles.optionRow}
-            disabled={isBusy}
-            onPress={() => setIsDetailedLogging(value => !value)}>
-            <Text style={styles.optionText}>
-              Detailed logging: {isDetailedLogging ? 'on' : 'off'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.optionRow}
-            disabled={isBusy}
-            onPress={() =>
-              setCollectMode(value =>
-                value === 'elements' ? 'stickerDiagnostic' : 'elements',
-              )
-            }>
-            <Text style={styles.optionText}>
-              Mode:{' '}
-              {collectMode === 'elements'
-                ? 'manual element copy'
-                : 'sticker diagnostic'}
-            </Text>
-          </TouchableOpacity>
-
-          {collectMode === 'stickerDiagnostic' ? (
-            <Text style={styles.optionHint}>
-              Sticker mode saves the lasso as a diagnostic sticker file only.
-              It does not insert into Collector.note.
-            </Text>
-          ) : null}
-        </View>
-        <View style={styles.buttonRow}>
-          <TouchableOpacity
-            style={styles.button}
-            disabled={isBusy}
-            onPress={closePluginView}>
-            <Text style={styles.buttonText}>Cancel</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.button,
-              !canCollect ? styles.disabledButton : null,
-            ]}
-            disabled={!canCollect}
-            onPress={executeCollect}>
-            <Text style={styles.buttonText}>
-              {isBusy ? 'Working...' : 'Collect now'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-    </SafeAreaView>
+    <CollectorChooserView
+      collectors={collectors}
+      status={status}
+      isBusy={isBusy}
+      isCaptureReady={isCaptureReady}
+      itemCount={itemCount}
+      skippedDuringCapture={skippedDuringCapture}
+      selectedCollectorForTargets={selectedCollectorForTargets}
+      onCollect={(collector, target) => {
+        void executeCollect(collector, target);
+      }}
+      onCollectInBackground={(collector, target) => {
+        void executeCollectInBackground(collector, target);
+      }}
+      onShowTargets={collector => setSelectedCollectorForTargets(collector)}
+      onBackToCollectors={() => setSelectedCollectorForTargets(null)}
+      onManageCollectors={() => {
+        setManageEntryMode('fromCollectorFlow');
+        setScreen({kind: 'manage'});
+      }}
+      onCancel={closePluginView}
+    />
   );
 }
-
-const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: '#ffffff',
-    padding: 24,
-    justifyContent: 'center',
-  },
-  card: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    padding: 24,
-    backgroundColor: '#ffffff',
-  },
-  title: {
-    fontSize: 26,
-    color: '#000000',
-    marginBottom: 16,
-    fontWeight: '700',
-  },
-  body: {
-    fontSize: 18,
-    color: '#000000',
-    marginBottom: 16,
-    lineHeight: 26,
-  },
-  status: {
-    fontSize: 15,
-    color: '#000000',
-    marginBottom: 16,
-    lineHeight: 22,
-  },
-  metaBox: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    padding: 10,
-    marginBottom: 24,
-  },
-  metaText: {
-    fontSize: 14,
-    color: '#000000',
-    lineHeight: 20,
-  },
-  buttonRow: {
-    flexDirection: 'row',
-    gap: 16,
-  },
-  button: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    paddingVertical: 12,
-    paddingHorizontal: 20,
-  },
-  disabledButton: {
-    opacity: 0.4,
-  },
-  buttonText: {
-    fontSize: 18,
-    color: '#000000',
-  },
-optionBox: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    padding: 10,
-    marginBottom: 24,
-  },
-  optionTitle: {
-    fontSize: 15,
-    color: '#000000',
-    fontWeight: '700',
-    marginBottom: 8,
-  },
-  optionRow: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    marginTop: 8,
-  },
-  optionText: {
-    fontSize: 15,
-    color: '#000000',
-  },
-  optionHint: {
-    fontSize: 13,
-    color: '#000000',
-    marginTop: 8,
-    lineHeight: 18,
-  },
-});
 
 export default App;
